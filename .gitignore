@@ -1,0 +1,14 @@
+.ignore/
+.vscrof/*
+**/.jj
+**/.DS_Store": true
+**/Thumbs.db": true
+
+/with-python/venv/
+/with-python/__pycache__/
+/with-python/*.pyc
+/with-python/.mypy_cache/
+
+/with-node/node_modules/
+/with-node/.next/
+/with-node/.turbo/
