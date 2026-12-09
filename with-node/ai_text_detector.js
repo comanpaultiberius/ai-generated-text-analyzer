@@ -1,53 +1,15 @@
 #!/usr/bin/env node
 /**
- * ai_text_detector.js
+ * ai_text_detector.js - heuristic AI-generated text analyzer (Node.js edition).
  *
- * A language-agnostic (tested with Romanian + English) heuristic tool that
- * estimates how "AI-generated-like" a piece of text is, using stylometric
- * and statistical signals rather than a black-box classifier.
+ * Author: Coman Paul-Tiberius - https://comanpaul.ro
  *
- * IMPORTANT / HONEST LIMITATIONS
- * -------------------------------
- * There is no reliable, general-purpose way to *prove* a text was written by
- * an AI. All public detectors (including commercial ones) have real false
- * positive/negative rates, and they are demonstrably worse on:
- *   - non-native writers / translated text
- *   - short texts (< ~150 words)
- *   - heavily edited AI text or heavily "AI-polished" human text
- *   - languages the underlying signal wasn't tuned on
+ * Same stylometric signals as the Python edition, without the optional
+ * language-model perplexity (no ML runtime here). No dependencies.
+ * It is a heuristic aid, not proof. See readme.md for details.
  *
- * This script does NOT give you a verdict of fact. It gives you a set of
- * transparent, inspectable signals plus a rough composite score, so a human
- * can make an informed judgment call. Do not use this to make high-stakes
- * decisions (e.g. academic penalties) without corroborating evidence.
- *
- * WHAT IT MEASURES
- * -----------------
- * 1. Sentence-length uniformity ("burstiness") - human writing tends to mix
- *    short and long sentences; a lot of default LLM output is more uniform.
- * 2. Lexical diversity (type-token ratio, corrected for length).
- * 3. Word-length uniformity.
- * 4. Repeated n-gram ratio - excessive repetition of 3/4-grams.
- * 5. Stopword ratio (very rough function-word density check, RO + EN lists
- *    included; extend STOPWORDS for other languages).
- * 6. Discourse-connector density - LLMs overuse certain transition/hedging
- *    phrases ("moreover", "furthermore", "it is worth noting", "în plus",
- *    "de asemenea", "este important de menționat", etc).
- * 7. Punctuation variety - human text usually has more punctuation variety
- *    (dashes, ellipses, exclamations) relative to sentence count.
- *
- * There is no built-in perplexity/local-LLM option in this Node version
- * (no bundled ML runtime) — see the bottom of the file for notes on adding
- * one via @xenova/transformers if you want that extra signal.
- *
- * USAGE
- * -----
- *   node ai_text_detector.js --file mytext.txt --lang ro
- *   node ai_text_detector.js --text "some text here" --lang en
- *   type mytext.txt | node ai_text_detector.js          (Windows)
- *   cat mytext.txt | node ai_text_detector.js            (macOS/Linux)
- *
- * No dependencies required — pure Node.js standard library.
+ *     node ai_text_detector.js --file mytext.txt
+ *     node ai_text_detector.js --file mytext.txt --extended --json
  */
 
 'use strict';
@@ -55,638 +17,565 @@
 const fs = require('fs');
 
 // --------------------------------------------------------------------------
-// Language resources (extend freely for other languages)
+// Language resources (extend freely; keep in sync with the Python version)
 // --------------------------------------------------------------------------
 
 const STOPWORDS = {
-  ro: new Set([
-    'și', 'sau', 'dar', 'iar', 'însă', 'că', 'să', 'de', 'la', 'cu', 'pe',
-    'un', 'o', 'in', 'în', 'din', 'pentru', 'ca', 'nu', 'se', 'este',
-    'sunt', 'a', 'al', 'ai', 'ale', 'acest', 'această', 'acestor',
-    'acesta', 'aceasta', 'care', 'ce', 'cum', 'unde', 'cine', 'mai',
-    'foarte', 'atât', 'deci', 'astfel', 'dacă', 'fie', 'prin', 'spre',
-    'peste', 'sub', 'fără', 'până', 'după', 'asupra',
-  ]),
-  en: new Set([
-    'the', 'a', 'an', 'and', 'or', 'but', 'if', 'then', 'so', 'of',
-    'to', 'in', 'on', 'at', 'for', 'with', 'by', 'as', 'is', 'are',
-    'was', 'were', 'be', 'been', 'being', 'this', 'that', 'these',
-    'those', 'it', 'its', 'they', 'them', 'their', 'which', 'who',
-    'what', 'when', 'where', 'how', 'not', 'no', 'yes', 'very',
-  ]),
+    ro: new Set([
+        'și', 'sau', 'dar', 'iar', 'însă', 'că', 'să', 'de', 'la', 'cu', 'pe',
+        'un', 'o', 'in', 'în', 'din', 'pentru', 'ca', 'nu', 'se', 'este',
+        'sunt', 'a', 'al', 'ai', 'ale', 'acest', 'această', 'acestor',
+        'acesta', 'aceasta', 'care', 'ce', 'cum', 'unde', 'cine', 'mai',
+        'foarte', 'atât', 'deci', 'astfel', 'dacă', 'fie', 'prin', 'spre',
+        'peste', 'sub', 'fără', 'până', 'după', 'asupra',
+    ]),
+    en: new Set([
+        'the', 'a', 'an', 'and', 'or', 'but', 'if', 'then', 'so', 'of',
+        'to', 'in', 'on', 'at', 'for', 'with', 'by', 'as', 'is', 'are',
+        'was', 'were', 'be', 'been', 'being', 'this', 'that', 'these',
+        'those', 'it', 'its', 'they', 'them', 'their', 'which', 'who',
+        'what', 'when', 'where', 'how', 'not', 'no', 'yes', 'very',
+    ]),
 };
 
-// Phrases LLMs (esp. default-tuned assistants) overuse. Not exhaustive.
-const AI_CONNECTOR_PHRASES = [
-  // English
-  'moreover', 'furthermore', 'additionally', 'in conclusion',
-  'it is important to note', 'it is worth noting', 'overall,',
-  'in summary', 'on the other hand', 'as a result', 'consequently',
-  "in today's world", 'in the realm of', 'delve into', 'delving into',
-  "it's important to", 'navigating the', 'unlock the', 'unleash',
-  'in this article', "let's explore", 'plays a crucial role',
-  'plays a vital role', 'a testament to', 'in the ever-evolving',
-  'when it comes to', "it's worth mentioning", 'not only... but also',
-  // Romanian
-  'în plus', 'de asemenea', 'cu toate acestea', 'în concluzie',
-  'este important de menționat', 'este esențial', 'un rol crucial',
-  'un rol esențial', 'pe de altă parte', 'în lumea de azi',
-  'în peisajul actual', 'pe măsură ce', 'haideți să explorăm',
-  'merită menționat', 'nu doar... ci și', 'în cele din urmă',
-  'un aspect fundamental', 'joacă un rol important',
+// Phrases default-tuned assistants overuse. Matched case-insensitively, on
+// whole words, after normalizing apostrophes and Romanian cedilla letters.
+const AI_PHRASES = [
+    // English
+    'moreover', 'furthermore', 'additionally', 'in conclusion', 'in summary',
+    'to summarize', 'overall,', 'ultimately,', 'in essence',
+    'it is important to note', "it's important to note", 'it is worth noting',
+    "it's worth noting", "it's worth mentioning", 'it is crucial to',
+    "it's crucial to", 'plays a crucial role', 'plays a vital role',
+    'plays a pivotal role', 'a testament to', "in today's world",
+    "in today's fast-paced", "in today's digital", 'in the realm of',
+    'in the ever-evolving', 'ever-evolving landscape', 'rapidly evolving',
+    'delve into', 'delves into', 'delving into', 'navigating the',
+    'navigate the complexities', 'unlock the', 'unlock new', 'unleash',
+    'harness the power', 'rich tapestry', 'a tapestry of', 'embark on',
+    'seamlessly', 'fostering', 'underscores the', 'highlights the importance',
+    'a myriad of', 'multifaceted', 'intricate', 'pivotal', 'paramount',
+    'cutting-edge', 'game-changer', "let's explore", "let's dive",
+    'a deep dive', 'in this article', "whether you're", 'when it comes to',
+    'on the other hand', 'as a result', 'consequently', 'by leveraging',
+    'stakeholders alike', 'valuable insights',
+    // Romanian
+    'în plus', 'de asemenea', 'cu toate acestea', 'în concluzie',
+    'în rezumat', 'este important de menționat', 'este important de reținut',
+    'este esențial', 'este crucial', 'un rol crucial', 'un rol esențial',
+    'un rol vital', 'pe de altă parte', 'în lumea de azi',
+    'în lumea de astăzi', 'în era digitală', 'în peisajul actual',
+    'pe măsură ce', 'haideți să explorăm', 'merită menționat',
+    'în cele din urmă', 'un aspect fundamental', 'joacă un rol important',
+    'o gamă largă de', 'o multitudine de', 'în continuă evoluție',
+    'fără îndoială', 'nu în ultimul rând',
 ];
 
-const SENTENCE_SPLIT_RE = /(?<=[.!?…])\s+(?=[A-ZĂÂÎȘȚ0-9"'„])/;
-const WORD_RE = /[A-Za-zĂÂÎȘȚăâîșț0-9]+(?:'[A-Za-zĂÂÎȘȚăâîșț]+)?/gu;
+// JS \b is ASCII-only even with the u flag, so use Unicode-aware lookarounds.
+const NW_BEFORE = '(?<![\\p{L}\\p{M}\\p{N}_])';
+const NW_AFTER = '(?![\\p{L}\\p{M}\\p{N}_])';
+
+// Constructions that span arbitrary words ("not only X but also Y").
+const AI_PATTERNS = [
+    `not only${NW_AFTER}[^.!?]{1,80}?${NW_BEFORE}but also`,
+    `nu doar${NW_AFTER}[^.!?]{1,80}?${NW_BEFORE}ci și`,
+    `nu numai${NW_AFTER}[^.!?]{1,80}?${NW_BEFORE}ci și`,
+    `it'?s not just${NW_AFTER}[^.!?]{1,60}?${NW_BEFORE}it'?s`,
+];
+
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const AI_PHRASE_RE = new RegExp(
+    [...AI_PHRASES]
+        .sort((a, b) => b.length - a.length)
+        .map((p) => `${NW_BEFORE}${escapeRe(p)}${NW_AFTER}`)
+        .concat(AI_PATTERNS)
+        .join('|'),
+    'giu'
+);
+
+const WORD_RE = /[\p{L}\p{M}\p{N}]+(?:'[\p{L}\p{M}\p{N}]+)*/gu;
+const SENTENCE_END_RE = /(?<=[.!?…])["')\]”’»]*\s+/u;
+const LIST_OR_HEADING_RE = /^\s*(?:[-*•]|\d+[.)]|#{1,6})\s+/;
+const PUNCT_RE = /[,;:–—()"…!?]|(?<=\s)-(?=\s)/g;
+
+// Minimums below which a signal is skipped instead of guessed.
+const MIN_SENTENCES = 3;
+const MIN_WORDS = 40;
+const MATTR_WINDOW = 50;
 
 // --------------------------------------------------------------------------
-// Tokenization helpers
+// Normalization, tokenization & stats helpers
 // --------------------------------------------------------------------------
 
-function splitSentences(text) {
-  const trimmed = text.trim();
-  if (!trimmed) return [];
-  return trimmed
-    .split(SENTENCE_SPLIT_RE)
-    .map((p) => p.trim())
-    .filter(Boolean);
+function normalize(text) {
+    // NFC, Romanian cedilla -> comma-below letters, curly -> straight apostrophes.
+    return text
+        .normalize('NFC')
+        .replace(/ş/g, 'ș').replace(/ţ/g, 'ț')
+        .replace(/Ş/g, 'Ș').replace(/Ţ/g, 'Ț')
+        .replace(/[’‘]/g, "'");
 }
 
 function tokenizeWords(text) {
-  const matches = text.toLowerCase().match(WORD_RE);
-  return matches || [];
+    return text.toLowerCase().match(WORD_RE) || [];
+}
+
+function splitParagraphs(text) {
+    return text.split(/\r?\n\s*\r?\n+/).map((p) => p.trim()).filter(Boolean);
+}
+
+function startsLowercase(fragment) {
+    const m = fragment.match(/[\p{L}\p{N}]/u);
+    return Boolean(m) && /\p{Ll}/u.test(m[0]);
+}
+
+/**
+ * Sentence split that works for any script: break after . ! ? … unless the
+ * next fragment starts lowercase (abbreviations, "e.g. this"). Paragraphs,
+ * list items and headings are always separate units, but wrapped prose
+ * lines inside one paragraph are joined back together.
+ */
+function splitSentences(text) {
+    const sentences = [];
+    for (const para of splitParagraphs(text)) {
+        const lines = para.split(/\r?\n/);
+        const blocks = lines.some((l) => LIST_OR_HEADING_RE.test(l))
+            ? lines.map((l) => l.trim()).filter(Boolean)
+            : [lines.map((l) => l.trim()).join(' ')];
+        for (const block of blocks) {
+            const merged = [];
+            for (let part of block.split(SENTENCE_END_RE)) {
+                part = part.trim();
+                if (!part) continue;
+                if (merged.length && startsLowercase(part)) merged[merged.length - 1] += ` ${part}`;
+                else merged.push(part);
+            }
+            sentences.push(...merged);
+        }
+    }
+    return sentences;
 }
 
 function ngrams(tokens, n) {
-  const result = [];
-  for (let i = 0; i + n <= tokens.length; i++) {
-    result.push(tokens.slice(i, i + n).join(' '));
-  }
-  return result;
+    const out = [];
+    for (let i = 0; i + n <= tokens.length; i++) out.push(tokens.slice(i, i + n).join(' '));
+    return out;
 }
 
-// --------------------------------------------------------------------------
-// Basic stats helpers
-// --------------------------------------------------------------------------
-
-function mean(arr) {
-  if (!arr.length) return 0;
-  return arr.reduce((a, b) => a + b, 0) / arr.length;
-}
-
-function pstdev(arr) {
-  if (arr.length < 1) return 0;
-  const m = mean(arr);
-  const variance = mean(arr.map((x) => (x - m) ** 2));
-  return Math.sqrt(variance);
-}
+const mean = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : 0);
+const pstdev = (a) => {
+    if (!a.length) return 0;
+    const m = mean(a);
+    return Math.sqrt(mean(a.map((x) => (x - m) ** 2)));
+};
+const cv = (a) => (a.length < 2 || !mean(a) ? 0 : pstdev(a) / mean(a));
+const clamp01 = (x) => Math.max(0, Math.min(1, x));
+const count = (text, re) => (text.match(re) || []).length;
 
 // --------------------------------------------------------------------------
-// Feature computations
+// Core feature computations
 // --------------------------------------------------------------------------
 
 function sentenceLengthStats(sentences) {
-  const lengths = sentences
-    .map((s) => tokenizeWords(s).length)
-    .filter((n) => n > 0);
-
-  if (lengths.length < 2) {
-    return {
-      mean: lengths[0] || 0,
-      std: 0,
-      cv: 0,
-      burstiness: 0,
-      nSentences: lengths.length,
-    };
-  }
-  const m = mean(lengths);
-  const std = pstdev(lengths);
-  const cv = m ? std / m : 0;
-  // Burstiness (Goh & Barabási style): (std - mean) / (std + mean)
-  // closer to -1 => very uniform (more "machine-like"); closer to +1 => bursty/human-like
-  const burstiness = std + m ? (std - m) / (std + m) : 0;
-  return { mean: m, std, cv, burstiness, nSentences: lengths.length };
+    const lengths = sentences.map((s) => tokenizeWords(s).length).filter((n) => n > 0);
+    if (!lengths.length) return { mean: 0, std: 0, cv: 0, burstiness: 0, nSentences: 0 };
+    const m = mean(lengths);
+    const std = pstdev(lengths);
+    // Burstiness (Goh & Barabási): -1 = perfectly regular, +1 = very bursty.
+    const burstiness = std + m ? (std - m) / (std + m) : 0;
+    return { mean: m, std, cv: m ? std / m : 0, burstiness, nSentences: lengths.length };
 }
 
 function lexicalDiversity(tokens) {
-  if (!tokens.length) return { ttr: 0, rootTtr: 0 };
-  const types = new Set(tokens);
-  const ttr = types.size / tokens.length;
-  const rootTtr = tokens.length ? types.size / Math.sqrt(tokens.length) : 0;
-  return { ttr, rootTtr };
+    // Raw TTR, root TTR and MATTR (moving-average TTR, length-independent).
+    if (!tokens.length) return { ttr: 0, rootTtr: 0, mattr: 0 };
+    const types = new Set(tokens).size;
+    let mattr;
+    if (tokens.length <= MATTR_WINDOW) {
+        mattr = types / tokens.length;
+    } else {
+        const window = new Map();
+        for (const t of tokens.slice(0, MATTR_WINDOW)) window.set(t, (window.get(t) || 0) + 1);
+        const ratios = [window.size / MATTR_WINDOW];
+        for (let i = MATTR_WINDOW; i < tokens.length; i++) {
+            const old = tokens[i - MATTR_WINDOW];
+            if (window.get(old) === 1) window.delete(old);
+            else window.set(old, window.get(old) - 1);
+            window.set(tokens[i], (window.get(tokens[i]) || 0) + 1);
+            ratios.push(window.size / MATTR_WINDOW);
+        }
+        mattr = mean(ratios);
+    }
+    return { ttr: types / tokens.length, rootTtr: types / Math.sqrt(tokens.length), mattr };
 }
 
 function wordLengthStats(tokens) {
-  if (!tokens.length) return { mean: 0, std: 0, cv: 0 };
-  const lengths = tokens.map((t) => t.length);
-  const m = mean(lengths);
-  const std = pstdev(lengths);
-  const cv = m ? std / m : 0;
-  return { mean: m, std, cv };
+    const lengths = tokens.map((t) => t.length);
+    return { mean: mean(lengths), std: pstdev(lengths), cv: cv(lengths) };
 }
 
 function repeatedNgramRatio(tokens, n = 3) {
-  const grams = ngrams(tokens, n);
-  if (!grams.length) return 0;
-  const counts = new Map();
-  for (const g of grams) counts.set(g, (counts.get(g) || 0) + 1);
-  let repeated = 0;
-  for (const c of counts.values()) if (c > 1) repeated += c;
-  return repeated / grams.length;
+    const grams = ngrams(tokens, n);
+    if (!grams.length) return 0;
+    const counts = new Map();
+    for (const g of grams) counts.set(g, (counts.get(g) || 0) + 1);
+    let repeated = 0;
+    for (const c of counts.values()) if (c > 1) repeated += c;
+    return repeated / grams.length;
 }
 
-function stopwordRatio(tokens, langHint) {
-  if (!tokens.length) return 0;
-  let stops;
-  if (langHint && STOPWORDS[langHint]) {
-    stops = STOPWORDS[langHint];
-  } else {
-    stops = new Set();
-    Object.values(STOPWORDS).forEach((set) => set.forEach((w) => stops.add(w)));
-  }
-  const hits = tokens.filter((t) => stops.has(t)).length;
-  return hits / tokens.length;
+function stopwordRatio(tokens, lang) {
+    if (!tokens.length) return 0;
+    const stops = STOPWORDS[lang] || new Set(Object.values(STOPWORDS).flatMap((s) => [...s]));
+    return tokens.filter((t) => stops.has(t)).length / tokens.length;
 }
 
-function connectorDensity(text) {
-  const low = text.toLowerCase();
-  let hits = 0;
-  for (const phrase of AI_CONNECTOR_PHRASES) {
-    hits += low.split(phrase).length - 1;
-  }
-  const words = Math.max(1, tokenizeWords(text).length);
-  return (hits / words) * 1000;
+function guessLanguage(tokens) {
+    let best = null;
+    let bestHits = 0;
+    for (const [lang, words] of Object.entries(STOPWORDS)) {
+        const hits = tokens.filter((t) => words.has(t)).length;
+        if (hits > bestHits) [best, bestHits] = [lang, hits];
+    }
+    return best;
+}
+
+function connectorHits(text) {
+    const found = new Map();
+    for (const m of text.matchAll(AI_PHRASE_RE)) {
+        const key = m[0].toLowerCase();
+        found.set(key, (found.get(key) || 0) + 1);
+    }
+    const total = [...found.values()].reduce((a, b) => a + b, 0);
+    const words = Math.max(1, tokenizeWords(text).length);
+    const top = [...found.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8);
+    return { per1000Words: (total / words) * 1000, count: total, top };
 }
 
 function punctuationVariety(text, nSentences) {
-  const marks = text.match(/[,;:\-–—()"'…!?]/g) || [];
-  const variety = new Set(marks).size;
-  const density = marks.length / Math.max(1, nSentences);
-  return { variety, density };
+    // Apostrophes and in-word hyphens are spelling, not punctuation choices.
+    const marks = text.match(PUNCT_RE) || [];
+    return { variety: new Set(marks).size, density: marks.length / Math.max(1, nSentences) };
 }
 
 // --------------------------------------------------------------------------
-// EXTENDED / OPTIONAL SIGNALS
-// These are weaker, noisier proxies than the core signals above (a clean,
-// well-formatted, well-organized human document is not evidence of AI
-// authorship by itself). They are computed and shown by default, but only
-// folded into the composite score if --extended is passed, and even then
-// at a capped minority weight. See scoreText() for how they're combined.
+// Extended (weaker, formatting-level) signals
 // --------------------------------------------------------------------------
-
-function splitParagraphs(text) {
-  return text
-    .split(/\r?\n\s*\r?\n+/)
-    .map((p) => p.trim())
-    .filter(Boolean);
-}
 
 function paragraphStats(paragraphs) {
-  if (paragraphs.length < 2) {
+    if (paragraphs.length < 2) return { nParagraphs: paragraphs.length, sentencesCv: 0, wordsCv: 0 };
     return {
-      nParagraphs: paragraphs.length,
-      sentencesPerParagraph: { mean: 0, std: 0, cv: 0 },
-      wordsPerParagraph: { mean: 0, std: 0, cv: 0 },
+        nParagraphs: paragraphs.length,
+        sentencesCv: cv(paragraphs.map((p) => splitSentences(p).length || 1)),
+        wordsCv: cv(paragraphs.map((p) => tokenizeWords(p).length)),
     };
-  }
-  const sentCounts = paragraphs.map((p) => splitSentences(p).length || 1);
-  const wordCounts = paragraphs.map((p) => tokenizeWords(p).length);
-
-  const sMean = mean(sentCounts);
-  const sStd = pstdev(sentCounts);
-  const wMean = mean(wordCounts);
-  const wStd = pstdev(wordCounts);
-
-  return {
-    nParagraphs: paragraphs.length,
-    sentencesPerParagraph: { mean: sMean, std: sStd, cv: sMean ? sStd / sMean : 0 },
-    wordsPerParagraph: { mean: wMean, std: wStd, cv: wMean ? wStd / wMean : 0 },
-  };
 }
 
-function specialCharacterAnalysis(text) {
-  const nChars = Math.max(1, text.length);
-  const zeroWidth = (text.match(/[\u200B-\u200D\uFEFF]/g) || []).length;
-  const oddSpaces = (text.match(/[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/g) || []).length;
-  const emDashes = (text.match(/—/g) || []).length;
-  const curlyQuotes = (text.match(/[“”‘’]/g) || []).length;
-  const straightQuotes = (text.match(/["']/g) || []).length;
-  const mixedQuoteStyles = curlyQuotes > 0 && straightQuotes > 0;
-
-  return {
-    zeroWidthCount: zeroWidth,
-    oddSpaceCount: oddSpaces,
-    zeroWidthPer1000Chars: (zeroWidth / nChars) * 1000,
-    oddSpacePer1000Chars: (oddSpaces / nChars) * 1000,
-    emDashCount: emDashes,
-    curlyQuoteCount: curlyQuotes,
-    straightQuoteCount: straightQuotes,
-    mixedQuoteStyles,
-  };
+function specialCharacters(raw) {
+    const curly = count(raw, /[“”‘’]/g);
+    const straight = count(raw, /["']/g);
+    return {
+        zeroWidth: count(raw, /[​-‍⁠﻿]/g),
+        oddSpaces: count(raw, /[   -   　]/g),
+        emDashes: count(raw, /—/g),
+        curlyQuotes: curly,
+        straightQuotes: straight,
+        mixedQuoteStyles: curly > 0 && straight > 0,
+    };
 }
 
-function textHygiene(text, nWords) {
-  const doubleSpaces = (text.match(/ {2,}/g) || []).length;
-  const doublePunct = (text.match(/([!?.,]){2,}/g) || []).filter((m) => m !== '...' && m !== '…').length;
-  const spaceBeforePunct = (text.match(/ [,.;:!?]/g) || []).length;
-  const trailingSpaceLines = (text.match(/[ \t]+\r?\n/g) || []).length;
-  const tabs = (text.match(/\t/g) || []).length;
-
-  const imperfections = doubleSpaces + doublePunct + spaceBeforePunct + trailingSpaceLines + tabs;
-  const words = Math.max(1, nWords);
-  // NOTE: direction is inverted vs most signals — very LOW imperfection
-  // density on a longer human-scale text is the suspicious direction
-  // (real human typing/pasting tends to leave small traces).
-  const imperfectionsPer1000Words = (imperfections / words) * 1000;
-
-  return {
-    doubleSpaces,
-    doublePunct,
-    spaceBeforePunct,
-    trailingSpaceLines,
-    tabs,
-    imperfectionsPer1000Words,
-  };
+function textHygiene(raw, nWords) {
+    const h = {
+        doubleSpaces: count(raw, /(?<=\S) {2,}(?=\S)/g),
+        doublePunct: (raw.match(/[!?.,]{2,}/g) || []).filter((m) => m !== '...').length,
+        spaceBeforePunct: count(raw, /\S [,.;:!?](?!\S)/g),
+        trailingSpaceLines: count(raw, /[ \t]+\r?\n/g),
+    };
+    const slips = Object.values(h).reduce((a, b) => a + b, 0);
+    h.per1000Words = (slips / Math.max(1, nWords)) * 1000;
+    return h;
 }
 
-function listAndMarkdownStructure(text, nWords) {
-  const lines = text.split(/\r?\n/);
-  const bulletLines = lines.filter((l) => /^\s*[-*•]\s+\S/.test(l));
-  const numberedLines = lines.filter((l) => /^\s*\d+[.)]\s+\S/.test(l));
-  const listLines = [...bulletLines, ...numberedLines];
-
-  const headerLines = lines.filter((l) => /^\s{0,3}#{1,6}\s+\S/.test(l));
-  const boldMarkers = (text.match(/\*\*[^*]+\*\*/g) || []).length;
-
-  let itemLengthCv = 0;
-  if (listLines.length >= 3) {
-    const lens = listLines.map((l) => tokenizeWords(l).length).filter((n) => n > 0);
-    const m = mean(lens);
-    const std = pstdev(lens);
-    itemLengthCv = m ? std / m : 0;
-  }
-
-  const words = Math.max(1, nWords);
-  return {
-    bulletItems: bulletLines.length,
-    numberedItems: numberedLines.length,
-    totalListItems: listLines.length,
-    headerCount: headerLines.length,
-    boldMarkerCount: boldMarkers,
-    listItemLengthCv: itemLengthCv, // low CV + enough items = suspiciously uniform list
-    markdownDensityPer1000Words: ((headerLines.length + boldMarkers) / words) * 1000,
-  };
+function listAndMarkdown(raw, nWords) {
+    const lines = raw.split(/\r?\n/);
+    const listLines = lines.filter((l) => /^\s*(?:[-*•]|\d+[.)])\s+\S/.test(l));
+    const headers = lines.filter((l) => /^\s{0,3}#{1,6}\s+\S/.test(l)).length;
+    const bold = count(raw, /\*\*[^*\n]+\*\*/g);
+    const itemLengths = listLines.map((l) => tokenizeWords(l).length).filter((n) => n > 0);
+    return {
+        listItems: listLines.length,
+        headers,
+        bold,
+        listItemLengthCv: itemLengths.length >= 3 ? cv(itemLengths) : 0,
+        markdownPer1000Words: ((headers + bold) / Math.max(1, nWords)) * 1000,
+    };
 }
 
 // --------------------------------------------------------------------------
 // Composite scoring
 // --------------------------------------------------------------------------
 
-function scoreText(text, langHint, options = {}) {
-  const { includeExtended = false, extendedWeight = 0.3 } = options;
+function makeScorer() {
+    const s = {
+        points: 0,
+        maxPoints: 0,
+        items: [],
+        add(name, suspicion, weight, detail) {
+            const awarded = weight * clamp01(suspicion);
+            s.points += awarded;
+            s.maxPoints += weight;
+            s.items.push({ name, awarded, weight, detail });
+        },
+        skip(name, reason) {
+            s.items.push({ name, awarded: null, weight: 0, detail: reason });
+        },
+        score() {
+            return s.maxPoints ? (s.points / s.maxPoints) * 100 : null;
+        },
+    };
+    return s;
+}
 
-  const sentences = splitSentences(text);
-  const tokens = tokenizeWords(text);
+function scoreText(input, lang = null, options = {}) {
+    const { includeExtended = false, extendedWeight = 0.3 } = options;
+    const raw = input;
+    const text = normalize(input);
+    const sentences = splitSentences(text);
+    const tokens = tokenizeWords(text);
+    const nWords = tokens.length;
 
-  let warning = null;
-  if (tokens.length < 40) {
-    warning =
-      'Text is quite short (<40 words). Stylometric signals are unreliable ' +
-      'at this length — treat any verdict here as very low confidence.';
-  }
+    const sls = sentenceLengthStats(sentences);
+    const lex = lexicalDiversity(tokens);
+    const wls = wordLengthStats(tokens);
+    const rep3 = repeatedNgramRatio(tokens, 3);
+    const rep4 = repeatedNgramRatio(tokens, 4);
+    const conn = connectorHits(text);
+    const punct = punctuationVariety(text, sls.nSentences);
+    const detectedLang = guessLanguage(tokens);
 
-  const sls = sentenceLengthStats(sentences);
-  const lex = lexicalDiversity(tokens);
-  const wls = wordLengthStats(tokens);
-  const rep3 = repeatedNgramRatio(tokens, 3);
-  const rep4 = repeatedNgramRatio(tokens, 4);
-  const stopRatio = stopwordRatio(tokens, langHint);
-  const conn = connectorDensity(text);
-  const punct = punctuationVariety(text, sls.nSentences || 1);
+    // ---- Core signals (0-1 suspicion each, higher = more AI-like) --------
+    // Thresholds are sensible defaults, not calibrated ground truth: tune
+    // them against labeled samples of the kind of text you actually check.
+    const core = makeScorer();
+    const enoughSentences = sls.nSentences >= MIN_SENTENCES;
+    const enoughWords = nWords >= MIN_WORDS;
 
-  // ---- Heuristic points system (0-100, higher = more "AI-like") -------
-  // Each sub-score is intentionally simple & inspectable, not a trained
-  // classifier. Tune thresholds against your own labeled samples if you
-  // can — these are reasonable defaults, not calibrated ground truth.
-  let points = 0;
-  let maxPoints = 0;
-  const breakdown = [];
+    if (enoughSentences) {
+        core.add('Uniform sentence lengths (low burstiness)', (0.65 - sls.cv) / 0.4, 25,
+            `length_cv=${sls.cv.toFixed(2)}, burstiness=${sls.burstiness.toFixed(2)}`);
+    } else {
+        core.skip('Uniform sentence lengths (low burstiness)', `needs >= ${MIN_SENTENCES} sentences`);
+    }
 
-  function add(name, conditionValue, weight, detail) {
-    maxPoints += weight;
-    const awarded = weight * conditionValue; // conditionValue in [0,1]
-    points += awarded;
-    breakdown.push({ name, awarded, weight, detail });
-  }
+    core.add('AI-style stock phrases / connectors', conn.per1000Words / 8, 25,
+        `${conn.per1000Words.toFixed(1)} per 1000 words (${conn.count} hits)`);
 
-  const clamp01 = (x) => Math.max(0, Math.min(1, x));
+    if (enoughWords) {
+        core.add('Low lexical diversity (MATTR)', (0.72 - lex.mattr) / 0.15, 10,
+            `mattr=${lex.mattr.toFixed(2)}, root_ttr=${lex.rootTtr.toFixed(2)}`);
+        core.add('Repeated 3-grams', (rep3 - 0.03) / 0.15, 10,
+            `3gram=${rep3.toFixed(2)}, 4gram=${rep4.toFixed(2)}`);
+    } else {
+        core.skip('Low lexical diversity (MATTR)', `needs >= ${MIN_WORDS} words`);
+        core.skip('Repeated 3-grams', `needs >= ${MIN_WORDS} words`);
+    }
 
-  // Low burstiness (uniform sentence length) -> more AI-like
-  const b = sls.burstiness;
-  const burstSuspicion = clamp01((0.3 - b) / (0.3 + 1.0));
-  add(
-    'Low sentence-length variety (burstiness)',
-    burstSuspicion,
-    25,
-    `burstiness=${b.toFixed(2)} (near -1 = very uniform, near +1 = bursty/human-like)`
-  );
+    if (enoughSentences) {
+        core.add('Low punctuation variety', (5 - punct.variety) / 5, 10,
+            `distinct_marks=${punct.variety}, marks_per_sentence=${punct.density.toFixed(2)}`);
+    } else {
+        core.skip('Low punctuation variety', `needs >= ${MIN_SENTENCES} sentences`);
+    }
 
-  // Low lexical diversity (root TTR) -> more AI-like
-  const rttr = lex.rootTtr;
-  const lexSuspicion = clamp01((6.0 - rttr) / 4.0);
-  add(
-    'Low lexical diversity (root TTR)',
-    lexSuspicion,
-    15,
-    `root_ttr=${rttr.toFixed(2)}, raw_ttr=${lex.ttr.toFixed(2)}`
-  );
+    // ---- Extended signals (informational unless --extended) --------------
+    const pStats = paragraphStats(splitParagraphs(raw));
+    const special = specialCharacters(raw);
+    const hygiene = textHygiene(raw, nWords);
+    const md = listAndMarkdown(raw, nWords);
+    const ext = makeScorer();
 
-  // Low word-length variability -> more AI-like
-  const wcv = wls.cv;
-  const wlenSuspicion = clamp01((0.55 - wcv) / 0.55);
-  add('Uniform word lengths', wlenSuspicion, 10, `word_length_cv=${wcv.toFixed(2)}`);
+    if (pStats.nParagraphs >= 3) {
+        ext.add('Uniform sentences-per-paragraph', (0.4 - pStats.sentencesCv) / 0.4, 20,
+            `cv=${pStats.sentencesCv.toFixed(2)}, paragraphs=${pStats.nParagraphs}`);
+        ext.add('Uniform words-per-paragraph', (0.4 - pStats.wordsCv) / 0.4, 20,
+            `cv=${pStats.wordsCv.toFixed(2)}`);
+    }
+    if (nWords >= 150) {
+        ext.add('Unusually "clean" text (no spacing slips)', (3 - hygiene.per1000Words) / 3, 20,
+            `slips=${hygiene.per1000Words.toFixed(1)} per 1000 words`);
+    }
+    if (md.listItems >= 3) {
+        ext.add('Uniform list-item lengths', (0.35 - md.listItemLengthCv) / 0.35, 20,
+            `items=${md.listItems}, cv=${md.listItemLengthCv.toFixed(2)}`);
+    }
+    ext.add('Markdown (headers/bold) left in text', md.markdownPer1000Words / 15, 10,
+        `${md.markdownPer1000Words.toFixed(1)} per 1000 words`);
+    const emPer1000 = (special.emDashes / Math.max(1, nWords)) * 1000;
+    ext.add('Heavy em-dash use', emPer1000 / 8, 10, `${emPer1000.toFixed(1)} per 1000 words`);
+    ext.add('Invisible / non-standard space characters', (special.zeroWidth + special.oddSpaces) / 5, 10,
+        `zero_width=${special.zeroWidth}, odd_spaces=${special.oddSpaces}`);
 
-  // Repetition of 3/4-grams beyond normal
-  const repSuspicion = clamp01((rep3 - 0.05) / 0.2);
-  add(
-    'Repeated 3-gram ratio',
-    repSuspicion,
-    10,
-    `repeated_3gram_ratio=${rep3.toFixed(2)}, repeated_4gram_ratio=${rep4.toFixed(2)}`
-  );
+    // ---- Final composite --------------------------------------------------
+    const coreScore = core.score();
+    const extScore = ext.score();
+    let composite = coreScore || 0;
+    if (includeExtended && extScore !== null) {
+        const w = clamp01(extendedWeight);
+        composite = composite * (1 - w) + extScore * w;
+    }
 
-  // AI-connector phrase density
-  const connSuspicion = clamp01(conn / 8.0); // 8+ hits/1000 words = strong
-  add(
-    "AI-style discourse connectors ('moreover', 'în plus', etc.)",
-    connSuspicion,
-    25,
-    `density=${conn.toFixed(2)} per 1000 words`
-  );
+    let verdict;
+    if (nWords < MIN_WORDS) verdict = 'Too short to judge (score shown for reference only)';
+    else if (composite >= 65) verdict = 'Likely AI-generated (or heavily AI-edited)';
+    else if (composite >= 40) verdict = 'Uncertain / mixed signals';
+    else verdict = 'Likely human-written';
 
-  // Punctuation variety - low variety/density -> more AI-like
-  const pv = punct.variety;
-  const punctSuspicion = clamp01((5 - pv) / 5.0);
-  add(
-    'Low punctuation variety',
-    punctSuspicion,
-    10,
-    `distinct_marks=${pv}, marks_per_sentence=${punct.density.toFixed(2)}`
-  );
-
-  const coreComposite = maxPoints ? (points / maxPoints) * 100 : 0;
-
-  // ---- Extended / optional signals (own category, own sub-score) ------
-  const paragraphs = splitParagraphs(text);
-  const pStats = paragraphStats(paragraphs);
-  const special = specialCharacterAnalysis(text);
-  const hygiene = textHygiene(text, tokens.length);
-  const listInfo = listAndMarkdownStructure(text, tokens.length);
-
-  let extPoints = 0;
-  let extMaxPoints = 0;
-  const extendedBreakdown = [];
-
-  function addExt(name, conditionValue, weight, detail) {
-    extMaxPoints += weight;
-    const awarded = weight * conditionValue;
-    extPoints += awarded;
-    extendedBreakdown.push({ name, awarded, weight, detail });
-  }
-
-  // Only meaningful with >=3 paragraphs; otherwise skip (weight 0 contribution)
-  if (pStats.nParagraphs >= 3) {
-    const pCv = pStats.sentencesPerParagraph.cv;
-    const paraSuspicion = clamp01((0.4 - pCv) / 0.4);
-    addExt(
-      'Uniform sentences-per-paragraph',
-      paraSuspicion,
-      20,
-      `cv=${pCv.toFixed(2)}, n_paragraphs=${pStats.nParagraphs}`
-    );
-
-    const wCv = pStats.wordsPerParagraph.cv;
-    const wParaSuspicion = clamp01((0.4 - wCv) / 0.4);
-    addExt(
-      'Uniform words-per-paragraph',
-      wParaSuspicion,
-      20,
-      `cv=${wCv.toFixed(2)}`
-    );
-  }
-
-  // "Too clean" text — direction inverted: very low imperfection rate on a
-  // long-enough text is the suspicious direction. Only meaningful past ~150 words.
-  if (tokens.length >= 150) {
-    const hygieneSuspicion = clamp01((3 - hygiene.imperfectionsPer1000Words) / 3);
-    addExt(
-      'Unusually "clean" formatting (few typos/spacing slips)',
-      hygieneSuspicion,
-      20,
-      `imperfections_per_1000_words=${hygiene.imperfectionsPer1000Words.toFixed(2)}`
-    );
-  }
-
-  // Uniform list-item lengths (only if there's an actual list to judge)
-  if (listInfo.totalListItems >= 3) {
-    const listSuspicion = clamp01((0.35 - listInfo.listItemLengthCv) / 0.35);
-    addExt(
-      'Suspiciously uniform list-item lengths',
-      listSuspicion,
-      20,
-      `n_items=${listInfo.totalListItems}, length_cv=${listInfo.listItemLengthCv.toFixed(2)}`
-    );
-  }
-
-  // Markdown density (headers/bold) in what looks like prose — weak signal,
-  // mostly useful for catching un-cleaned chatbot copy-paste.
-  const mdSuspicion = clamp01(listInfo.markdownDensityPer1000Words / 15);
-  addExt(
-    'Markdown formatting present (headers/bold) in plain text',
-    mdSuspicion,
-    10,
-    `density=${listInfo.markdownDensityPer1000Words.toFixed(2)} per 1000 words`
-  );
-
-  // Invisible/odd unicode characters — informational, small weight; mainly
-  // useful for catching copy-pasted or watermarked/obfuscated AI output.
-  const invisSuspicion = clamp01((special.zeroWidthCount + special.oddSpaceCount) / 5);
-  addExt(
-    'Invisible or non-standard unicode spacing characters',
-    invisSuspicion,
-    10,
-    `zero_width=${special.zeroWidthCount}, odd_spaces=${special.oddSpaceCount}`
-  );
-
-  const extendedComposite = extMaxPoints ? (extPoints / extMaxPoints) * 100 : null;
-
-  // ---- Final composite ---------------------------------------------------
-  // Extended signals are OFF by default. When enabled, they're blended in
-  // at a capped minority weight so a handful of weak/noisy signals can't
-  // outvote the stronger core signals (see conversation: avoiding dilution).
-  let composite = coreComposite;
-  if (includeExtended && extendedComposite !== null) {
-    const w = clamp01(extendedWeight);
-    composite = coreComposite * (1 - w) + extendedComposite * w;
-  }
-
-  let verdict;
-  if (composite >= 65) verdict = 'Likely AI-generated (or heavily AI-edited)';
-  else if (composite >= 40) verdict = 'Uncertain / mixed signals';
-  else verdict = 'Likely human-written';
-
-  return {
-    compositeScore: composite,
-    coreCompositeScore: coreComposite,
-    extendedCompositeScore: extendedComposite,
-    extendedIncluded: includeExtended,
-    verdict,
-    warning,
-    nWords: tokens.length,
-    nSentences: sls.nSentences,
-    nParagraphs: pStats.nParagraphs,
-    breakdown,
-    extendedBreakdown,
-    raw: {
-      sentenceStats: sls,
-      lexicalDiversity: lex,
-      wordLengthStats: wls,
-      repeated3gramRatio: rep3,
-      repeated4gramRatio: rep4,
-      stopwordRatio: stopRatio,
-      connectorDensity: conn,
-      punctuation: punct,
-      paragraphStats: pStats,
-      specialCharacters: special,
-      textHygiene: hygiene,
-      listAndMarkdown: listInfo,
-    },
-  };
+    return {
+        compositeScore: composite,
+        coreScore,
+        extendedScore: extScore,
+        extendedIncluded: includeExtended,
+        verdict,
+        nWords,
+        nSentences: sls.nSentences,
+        nParagraphs: pStats.nParagraphs,
+        language: lang || detectedLang,
+        breakdown: core.items,
+        extendedBreakdown: ext.items,
+        connectorHits: conn.top,
+        raw: {
+            sentenceStats: sls,
+            lexicalDiversity: lex,
+            wordLengthStats: wls,
+            repeated3gramRatio: rep3,
+            repeated4gramRatio: rep4,
+            stopwordRatio: stopwordRatio(tokens, lang || detectedLang),
+            connectors: conn,
+            punctuation: punct,
+            paragraphStats: pStats,
+            specialCharacters: special,
+            textHygiene: hygiene,
+            listAndMarkdown: md,
+        },
+    };
 }
 
 // --------------------------------------------------------------------------
 // CLI
 // --------------------------------------------------------------------------
 
-function printBreakdown(items) {
-  for (const { name, awarded, weight, detail } of items) {
-    const namePadded = name.padEnd(55);
-    const scorePadded = `${awarded.toFixed(1)}/${weight}`.padEnd(9);
-    console.log(`  ${namePadded} ${scorePadded} (${detail})`);
-  }
+function printItems(items) {
+    for (const { name, awarded, weight, detail } of items) {
+        const score = awarded === null ? 'skipped' : `${awarded.toFixed(1)}/${weight}`;
+        console.log(`  ${name.padEnd(45)} ${score.padStart(9)}  (${detail})`);
+    }
 }
 
-function printReport(result) {
-  const line = '='.repeat(70);
-  console.log(line);
-  console.log('AI-TEXT HEURISTIC REPORT (not a definitive verdict)');
-  console.log(line);
-  console.log(`Words analyzed      : ${result.nWords}`);
-  console.log(`Sentences analyzed  : ${result.nSentences}`);
-  console.log(`Paragraphs analyzed : ${result.nParagraphs}`);
-  if (result.warning) {
-    console.log(`\n⚠  ${result.warning}`);
-  }
+function printReport(r) {
+    const line = '='.repeat(78);
+    const rule = '-'.repeat(78);
+    console.log(line);
+    console.log('AI-TEXT HEURISTIC REPORT (not a definitive verdict)');
+    console.log(line);
+    console.log(`Words / sentences / paragraphs : ${r.nWords} / ${r.nSentences} / ${r.nParagraphs}`);
+    console.log(`Language (hint or guess)       : ${r.language || 'unknown'}`);
+    console.log(`\nComposite suspicion score : ${r.compositeScore.toFixed(1)} / 100`);
+    console.log(`Verdict                   : ${r.verdict}`);
+    if (r.extendedIncluded && r.extendedScore !== null) {
+        console.log(`  (core=${r.coreScore.toFixed(1)}, extended=${r.extendedScore.toFixed(1)}, blended)`);
+    }
 
-  console.log(`\nComposite suspicion score : ${result.compositeScore.toFixed(1)} / 100`);
-  console.log(`Verdict                   : ${result.verdict}`);
-  if (result.extendedIncluded) {
+    console.log("\nCORE signals (higher 'awarded' = more AI-like on that axis):");
+    console.log(rule);
+    printItems(r.breakdown);
+    if (r.connectorHits.length) {
+        console.log(`  stock phrases found: ${r.connectorHits.map(([p, n]) => `'${p}' x${n}`).join(', ')}`);
+    }
+    console.log(rule);
+
+    console.log(r.extendedIncluded
+        ? '\nEXTENDED signals (blended into the composite):'
+        : '\nEXTENDED signals - informational only (pass --extended to blend in):');
+    console.log(rule);
+    printItems(r.extendedBreakdown);
+    console.log(rule);
     console.log(
-      `  (core=${result.coreCompositeScore.toFixed(1)}, extended=${
-        result.extendedCompositeScore === null ? 'n/a' : result.extendedCompositeScore.toFixed(1)
-      }, blended per --extended-weight)`
+        '\nThis is a heuristic aid, not proof. Short texts, skilled editing,\n' +
+        'non-native phrasing or an unusual personal style can push the score\n' +
+        'either way. Never use it alone for a decision that affects a person.'
     );
-  }
+}
 
-  console.log("\nCORE signals (higher 'awarded' = more AI-like on that axis):");
-  console.log('-'.repeat(70));
-  printBreakdown(result.breakdown);
-  console.log('-'.repeat(70));
+const HELP = `Heuristic AI-generated text detector (Node.js edition).
+Author: Coman Paul-Tiberius (https://comanpaul.ro)
 
-  if (result.extendedBreakdown.length) {
-    const label = result.extendedIncluded
-      ? 'EXTENDED signals (included in composite above)'
-      : 'EXTENDED signals — informational only, NOT included in composite\n' +
-        '(these are weaker/noisier proxies; pass --extended to blend them in)';
-    console.log(`\n${label}:`);
-    console.log('-'.repeat(70));
-    printBreakdown(result.extendedBreakdown);
-    console.log('-'.repeat(70));
-  }
+Usage:
+  node ai_text_detector.js --file mytext.txt
+  node ai_text_detector.js --text "some text"
+  cat mytext.txt | node ai_text_detector.js        (Get-Content / type on Windows)
 
-  console.log(
-    '\nRemember: this is a heuristic aid, not proof. Short texts, skilled\n' +
-      'editing, non-native phrasing, or unusual personal style can all\n' +
-      'push the score in either direction. Use judgment, not automation,\n' +
-      'for any decision that affects a person.'
-  );
+Options:
+  --file PATH             UTF-8 text file to analyze.
+  --text TEXT             Raw text to analyze (quote it).
+  --lang ro|en            Language hint (only affects the informational stopword ratio).
+  --extended              Blend the extended formatting signals into the score.
+  --extended-weight W     Share (0-1) of the score the extended signals get. Default 0.3.
+  --json                  Print the full result as JSON.
+  -h, --help              Show this help.
+`;
+
+function fail(message) {
+    console.error(`error: ${message}\nUse --help for usage.`);
+    process.exit(2);
 }
 
 function parseArgs(argv) {
-  const args = { file: null, text: null, lang: null, extended: false, extendedWeight: 0.3 };
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === '--file') args.file = argv[++i];
-    else if (a === '--text') args.text = argv[++i];
-    else if (a === '--lang') args.lang = argv[++i];
-    else if (a === '--extended') args.extended = true;
-    else if (a === '--extended-weight') args.extendedWeight = parseFloat(argv[++i]);
-    else if (a === '--help' || a === '-h') args.help = true;
-  }
-  return args;
-}
-
-function readStdin() {
-  try {
-    return fs.readFileSync(0, 'utf-8');
-  } catch (e) {
-    return '';
-  }
+    const args = { file: null, text: null, lang: null, extended: false, extendedWeight: 0.3, json: false };
+    const value = (i, flag) => {
+        if (i >= argv.length || argv[i].startsWith('--')) fail(`${flag} needs a value`);
+        return argv[i];
+    };
+    for (let i = 0; i < argv.length; i++) {
+        const a = argv[i];
+        if (a === '--file') args.file = value(++i, a);
+        else if (a === '--text') args.text = value(++i, a);
+        else if (a === '--lang') args.lang = value(++i, a);
+        else if (a === '--extended') args.extended = true;
+        else if (a === '--extended-weight') args.extendedWeight = Number(value(++i, a));
+        else if (a === '--json') args.json = true;
+        else if (a === '--help' || a === '-h') args.help = true;
+        else fail(`unknown argument '${a}'`);
+    }
+    if (args.lang && !STOPWORDS[args.lang]) fail(`--lang must be one of: ${Object.keys(STOPWORDS).join(', ')}`);
+    if (!(args.extendedWeight >= 0 && args.extendedWeight <= 1)) fail('--extended-weight must be between 0 and 1');
+    return args;
 }
 
 function main() {
-  const args = parseArgs(process.argv.slice(2));
+    const args = parseArgs(process.argv.slice(2));
+    if (args.help) {
+        console.log(HELP);
+        return;
+    }
 
-  if (args.help) {
-    console.log(
-      'Usage:\n' +
-        '  node ai_text_detector.js --file mytext.txt [--lang ro|en]\n' +
-        '  node ai_text_detector.js --text "some text" [--lang ro|en]\n' +
-        '  cat mytext.txt | node ai_text_detector.js   (or "type" on Windows)\n' +
-        '\n' +
-        'Optional extended (structural/formatting) signals:\n' +
-        '  --extended                Blend extended signals into the composite score.\n' +
-        '                            Without this flag they are still computed and shown,\n' +
-        '                            just not counted in the score (see design notes at\n' +
-        '                            the top of this file for why).\n' +
-        '  --extended-weight 0.3     Max share (0-1) the extended category can contribute\n' +
-        '                            when --extended is on. Default 0.3 (30%).\n'
-    );
-    process.exit(0);
-  }
+    let text;
+    if (args.file) text = fs.readFileSync(args.file, 'utf-8');
+    else if (args.text) text = args.text;
+    else if (!process.stdin.isTTY) text = fs.readFileSync(0, 'utf-8');
+    else fail('provide --file, --text, or pipe text via stdin');
+    text = text.replace(/^﻿/, '');
 
-  let text;
-  if (args.file) {
-    text = fs.readFileSync(args.file, 'utf-8');
-  } else if (args.text) {
-    text = args.text;
-  } else if (!process.stdin.isTTY) {
-    text = readStdin();
-  } else {
-    console.error('Provide --file, --text, or pipe text via stdin. Use --help for usage.');
-    process.exit(1);
-    return;
-  }
-
-  const result = scoreText(text, args.lang, {
-    includeExtended: args.extended,
-    extendedWeight: args.extendedWeight,
-  });
-  printReport(result);
+    const result = scoreText(text, args.lang, {
+        includeExtended: args.extended,
+        extendedWeight: args.extendedWeight,
+    });
+    if (args.json) console.log(JSON.stringify(result, null, 2));
+    else printReport(result);
 }
 
 if (require.main === module) {
-  main();
+    main();
 }
 
-module.exports = { scoreText, tokenizeWords, splitSentences };
+module.exports = { scoreText, tokenizeWords, splitSentences, normalize };
