@@ -1,0 +1,9 @@
+So I finally fixed the boiler. Took three weekends, two trips to the hardware store and one very awkward call to my brother-in-law, who - of course - knew exactly what was wrong the second I described the noise.
+
+The pressure valve. That's it. A twelve-euro part.
+
+Anyway, the thing kept clicking every few minutes, then it would go quiet for an hour, then click again; I thought it was the thermostat at first (it's ancient, the display barely works) so I swapped that out, which did nothing except cost me forty euros and an afternoon. Then I watched maybe six YouTube videos. Half of them were for a completely different model!
+
+What I learned: read the manual first. Actually read it, don't skim. Page 14 literally has a troubleshooting table with "clicking noise, intermittent" as the first row.
+
+I'm not proud of this. But the house is warm now, and the kids stopped complaining, so... I'll take it.

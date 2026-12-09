@@ -1,0 +1,7 @@
+Artificial intelligence is changing how businesses work, and customer service is where most people notice it first.
+
+Chatbots answer the common questions fast. They don't sleep, so nobody waits until Monday for a reply about a delivery. They also learn from every conversation and get better over time - at least in theory; in practice the one on my bank's site still can't tell a lost card from a stolen one.
+
+There are real problems too. Data privacy is the obvious one. Bias in the models is another, and then there's the question nobody likes to ask out loud: what happens to the people who used to answer those calls?
+
+Used carefully, though, AI can help people do their jobs better instead of replacing them. That's the bet most companies are making right now. Whether it pays off depends less on the technology than on how honestly it gets rolled out.

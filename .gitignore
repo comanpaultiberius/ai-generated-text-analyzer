@@ -1,8 +1,8 @@
 .ignore/
 .vscrof/*
 **/.jj
-**/.DS_Store": true
-**/Thumbs.db": true
+**/.DS_Store
+**/Thumbs.db
 
 /with-python/venv/
 /with-python/__pycache__/
